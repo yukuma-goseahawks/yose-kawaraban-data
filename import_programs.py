@@ -250,12 +250,59 @@ class Act:
 
 
 class Program:
+    """1つの番組。ふだんは昼の部・夜の部（slot）。正月などの部制（第一部〜第四部）では part に部の番号を入れ、
+    slot はその部が昼・夜のどちらに当たるか（開演が16時より前なら昼）にする。"""
+
     def __init__(self, venue, slot, year, month, first, last, title, source_name, source_url, acts,
-                 status="complete", note=None):
+                 status="complete", note=None, part=None, start=None, end=None):
         self.venue, self.slot = venue, slot
         self.dates = [dt.date(year, month, d) for d in range(first, last + 1)]
         self.title, self.source_name, self.source_url = title, source_name, source_url
         self.acts, self.status, self.note = acts, status, note
+        self.part = part                    # 部の番号（1〜）。部制でなければ None
+        self.start, self.end = start, end   # 開演・終演の時刻（"11:00"）。分からなければ None
+
+
+KANJI_NUM = str.maketrans("一二三四五六七八九", "123456789")
+PART_LABELS = {1: "第一部", 2: "第二部", 3: "第三部", 4: "第四部", 5: "第五部", 6: "第六部"}
+
+
+def part_number(text):
+    """「第一部」「〔　二　部　〕」「第３部」「【引き続き二部】」→ 部の番号。部の見出しでなければ None"""
+    t = re.sub(r"\s", "", zen_num(text))
+    m = re.fullmatch(r"[〔【\[(（]?(?:第|引き続き)?([一二三四五六1-6])部[〕】\])）]?(?:[(（].*)?", t)
+    return int(m.group(1).translate(KANJI_NUM)) if m else None
+
+
+def clock(text):
+    """「ＡＭ１１：００」「PM2:20」「9 時 00 分」「14:30」→ "11:00"／"14:20"／"9:00"。読めなければ None"""
+    t = re.sub(r"\s", "", zen_num(text)).upper()
+    m = re.search(r"(AM|PM|午前|午後)?(\d{1,2})[:：時](\d{2})", t)
+    if not m:
+        return None
+    h = int(m.group(2))
+    if m.group(1) in ("PM", "午後") and h < 12:
+        h += 12
+    return f"{h}:{m.group(3)}"
+
+
+def times_in(text):
+    """「(11:00〜14:30)」「（ＡＭ１１：００～ＰＭ１：４０）」→ ("11:00", "14:30")"""
+    t = zen_num(text)
+    parts = re.split(r"[〜～~-]", t, maxsplit=1)
+    start = clock(parts[0]) if parts else None
+    end = clock(parts[1]) if len(parts) > 1 else None
+    if start and end and parts[1] and not re.search(r"AM|PM|午前|午後", parts[1].upper()) \
+            and re.search(r"PM|午後", parts[0].upper()) and int(end.split(":")[0]) < 12:
+        end = f"{int(end.split(':')[0]) + 12}:{end.split(':')[1]}"
+    return start, end
+
+
+def slot_of_start(start, default="day"):
+    """開演時刻から昼・夜を決める（16時より前に始まる部は昼）"""
+    if not start:
+        return default
+    return "day" if int(start.split(":")[0]) < 16 else "night"
 
 
 def days_in(text):
@@ -272,18 +319,21 @@ MARKERS = "┌｜│└"
 
 
 def label_split(line):
-    """先頭の5文字幅（半角は0.5）を芸種欄として切り出す"""
-    width, i = 0.0, 0
-    while i < len(line) and width < 5:
-        width += 0.5 if unicodedata.east_asian_width(line[i]) in ("H", "Na") else 1
-        i += 1
-    label, rest = line[:i], line[i:]
-    if not rest:
-        return None
-    marker = rest[0] if rest[0] in MARKERS else ""
-    if not marker and rest[0] not in "　 ":
-        return None
-    return squash(label), marker, rest[1:]
+    """芸種欄と名前を分ける。┌│└ があればそこで、なければ先頭の5文字幅（半角は0.5）を芸種欄とする"""
+    m = re.search(r"[┌｜│└]", line)
+    if m:
+        return squash(line[:m.start()]), line[m.start()], line[m.start() + 1:]
+    for text in (line, line[1:] if line.startswith("　") else None):  # 「　俗　　　曲　…」のように1字下げのこともある
+        if not text:
+            continue
+        width, i = 0.0, 0
+        while i < len(text) and width < 5:
+            width += 0.5 if unicodedata.east_asian_width(text[i]) in ("H", "Na") else 1
+            i += 1
+        label, rest = text[:i], text[i:]
+        if rest and rest[0] in "　 ":
+            return squash(label), "", rest[1:]
+    return None
 
 
 def plausible_name(name):
@@ -291,55 +341,61 @@ def plausible_name(name):
         return False  # 名簿の区切り線など
     if not 1 <= len(name) <= 14 or re.search(r"[0-9０-９（）()『』「」：:【】]", name):
         return False
+    if name in ("寿獅子", "壽獅子"):
+        return False  # 演目（出演者の名前がない）
     return not any(w in name for w in ("口上", "番組", "前座", "仲入", "中入", "お囃子"))
 
 
-def parse_suzumoto_page(url):
-    s = fetch(url)
-    s = s.replace("<鈴本余一会>", "＜鈴本余一会＞")
-    h3 = re.search(r"<h3>(.*?)</h3>", s, re.S)
-    body = re.search(r'<div id="update1">(.*?)</div>', s, re.S)
-    if not h3 or not body:
-        return None
-    head = zen_num(text_of(h3.group(1)))
-    m = re.search(r"(\d+)月(上席|中席|下席)?.*?[（(](\d+)日[～〜~-](\d+)日[)）]", head)
-    yoichi = re.search(r"(\d+)月(\d+)日(昼|夜)の部", head)
-    lines = text_of(re.sub(r"<br\s*/?>", "\n", body.group(1), flags=re.I)).split("\n")
-
-    acts, group = [], None
+def suzumoto_acts(lines, skip=()):
+    """鈴本の番組の行（「落　　　語┌柳　家　吉　　　緑 [4,9日出演]」など）→ 昼／夜ごとの Act の並び。
+    1ページに昼の部・夜の部の両方がある日替わりのページは「＜昼の部＞」「＜夜の部＞」の行で分ける。"""
+    by_slot = {None: []}
+    acts, group, slot = by_slot[None], None, None
     for raw in lines:
         line = raw.rstrip()
-        if not line.strip():
+        if not line.strip() or any(squash(line) == squash(x) for x in skip):
+            continue  # 空行、見出しと同じ会の名前（「鈴本年忘れ 禁酒番屋で吞んだ暮れ」）
+        if re.search(r"(前\s*座|笛|お囃子)\s*：", line) or line.lstrip().startswith("※予定表"):
+            break  # 余一会の末尾（前座・お囃子の一覧）、注意書き
+        mark = re.search(r"[＜<]\s*(昼|夜)\s*の\s*部\s*[＞>]", line)
+        if mark:
+            slot = "day" if mark.group(1) == "昼" else "night"
+            acts, group = by_slot.setdefault(slot, []), None
             continue
-        if re.search(r"(前\s*座|笛|お囃子)\s*：", line):
-            break  # 余一会の末尾（前座・お囃子の一覧）
-        sub = re.match(r"^\s*\[(\d+)日\s*(.+?)\s*代演\s*\]\s*$", line)
-        if sub and acts:
-            acts[-1].entries[-1].subs[int(sub.group(1))] = squash(sub.group(2))
+        subs = re.findall(r"\[\s*([\d,，・]+)日\s*(.+?)\s*代演\s*\]", line)
+        if subs and acts and not re.sub(r"\[[^\]]*\]", "", line).strip():
+            for days, name in subs:  # [9日 林　家　楽　一 代演][8,9日　江戸家　猫　八 代演]
+                for d in days_in(days):
+                    acts[-1].entries[-1].subs[d] = squash(name)
             continue
         bracket = re.search(r"\[([^\]]*)\]\s*$", line)
         info = bracket.group(1) if bracket else ""
         if bracket:
             line = line[:bracket.start()]
+        program = re.match(r"^\s*『[^』]*』\s*(.+)$", line)
+        if program:
+            line = "　" * 6 + program.group(1)  # 一門会：「『大安売り』　　金原亭　小　駒」の演目は名前でない
         parts = label_split(line)
         if not parts:
             continue
         label, marker, rest = parts
-        name = squash(rest)
-        if not plausible_name(name) or label in ("開口一番",):
-            continue
+        name = squash(rest).strip(".")  # 「如月琉　.」：字下げ用の点
+        if not plausible_name(name) or label in ("開口一番",) or re.search(r"^[〜～~]|[〜～~]$", name):
+            continue  # 「～冬の鈴本　それぞれの二番煎じ～」のような副題
+        label = "" if label in ("交代出演", "特別出演") else label
+        is_alt_label = squash(parts[0]) == "交代出演"
         entry = Entry(name)
-        if label and label != "交代出演":
+        if label:
             entry.genre = label  # 交互出演で芸種が違う場合（ウクレレ漫談／ものまね）
         if "出演" in info:
             entry.days = set(days_in(info))
-        elif "休演" in info:
-            entry.absent = set(days_in(info))
+        elif "休演" in info or "移動" in info:
+            entry.absent = set(days_in(re.sub(r"第\d+部.*", "", zen_num(info))))  # 「9日第2部へ移動」はその日はこの部に出ない
 
-        if marker == "┌" and label and label != "交代出演":
+        if marker == "┌" and label:
             group = Act(label, [entry])
             acts.append(group)
-        elif group and (label == "交代出演" or (label and marker in "｜│└" and marker)):
+        elif group and (is_alt_label or (label and marker in "｜│└" and marker)):
             group.alternating = True
             group.entries.append(entry)
         elif group and not label and marker in "｜│└" and marker:
@@ -354,41 +410,104 @@ def parse_suzumoto_page(url):
             group.alternating = True
             group.entries.append(entry)
         else:
-            group = Act(label or (acts[-1].genre if acts else "落語"), [entry])
+            group = Act(label, [entry])  # 芸種の書いていない行（特別出演・一門会など）は名簿の芸種を使う
             acts.append(group)
             group = None if not marker else group
-        entry._opened = marker == "┌" and label == "交代出演"
+        entry._opened = marker == "┌" and is_alt_label
+    return {k: v for k, v in by_slot.items() if v}
 
-    if not acts:
-        return None
-    acts[-1].tori = True
-    slot = "night" if ("yoru" in url or (yoichi and yoichi.group(3) == "夜")) else "day"
-    if m:
-        month, first, last = int(m.group(1)), int(m.group(3)), int(m.group(4))
-        title = f"{month}月{m.group(2) or ''} {'夜' if slot == 'night' else '昼'}の部"
+
+def suzumoto_year(month):
+    return TODAY.year + (1 if month < TODAY.month - 6 else 0)
+
+
+def parse_suzumoto_page(url):
+    """鈴本のページ1つ → 番組のリスト。
+
+    ・定席（「１２月中席（１１日～２０日）昼の部」）　・正月二之席（「正月二之席（１１日～２０日）昼の部」）
+    ・正月初席の部制（「正月初席（１日～１０日）第１部」、時刻は「第１部（ＡＭ１１：００～ＰＭ１：４０）」）
+    ・日替わり（「１２月２１日（月）昼の部」、昼夜が1ページの「１２月１８日（金）」）　・余一会
+    """
+    s = fetch(url)
+    s = s.replace("<鈴本余一会>", "＜鈴本余一会＞")
+    h3 = re.search(r"<h3>(.*?)</h3>", s, re.S)
+    if not h3:
+        return []
+    head_lines = [zen_num(squash(text_of(x))) for x in re.split(r"<br\s*/?>", h3.group(1))]
+    head = head_lines[0]
+    event = next((x for x in head_lines[1:] if x), None)  # 「鈴本年忘れ禁酒番屋で吞んだ暮れ」
+    # 番組の入った欄だけをつなげる（料金・前売の案内の欄は除く）
+    bodies = [b for b in re.findall(r'<div id="update\d">(.*?)</div>', s, re.S) if re.search(r"落\s*語|[┌└『]", b)]
+    if not bodies:
+        return []
+    # タグは空白にせず取り除く（字下げの幅で芸種欄を読むため）
+    lines = html.unescape(re.sub(r"<[^>]+>", "", re.sub(r"<br\s*/?>", "\n", "\n".join(bodies), flags=re.I))).split("\n")
+    by_slot = suzumoto_acts(lines, skip=[event] if event else [])
+    if not by_slot:
+        return []
+    url_slot = "night" if ("yoru" in url or "夜の部" in head) else "day"
+    src = ("鈴本演芸場 公式サイト", url)
+    out = []
+
+    def finish(acts):
+        if not any(a.tori for a in acts):
+            acts[-1].tori = True
+        return acts
+
+    def label_of(slot):
+        return "昼の部" if slot == "day" else "夜の部"
+
+    regular = re.search(r"(\d+)月(上席|中席|下席)?.*?[（(](\d+)日[～〜~-](\d+)日[)）]", head)
+    shogatsu = re.search(r"正月(初席|二之席)[（(](\d+)日[～〜~-](\d+)日[)）]\s*(?:第(\d)部)?", head)
+    daily = re.search(r"(\d+)月(\d+)日[（(].[)）]\s*(昼の部|夜の部)?の番組", head)
+    yoichi = re.search(r"(\d+)月(\d+)日(昼|夜)の部", head)
+    acts = next(iter(by_slot.values()))
+    if shogatsu:
+        first, last = int(shogatsu.group(2)), int(shogatsu.group(3))
+        name = "正月" + shogatsu.group(1)
+        if shogatsu.group(4):
+            part = int(shogatsu.group(4))
+            plain = zen_num(squash(text_of(s)))
+            tm = re.search(rf"第{part}部[（(]([^）)]+)[)）]", plain)
+            start, end = times_in(tm.group(1)) if tm else (None, None)
+            out.append(Program("suzumoto", slot_of_start(start), suzumoto_year(1), 1, first, last,
+                               f"{name} {PART_LABELS[part]}", *src, finish(acts), part=part, start=start, end=end))
+        else:
+            out.append(Program("suzumoto", url_slot, suzumoto_year(1), 1, first, last,
+                               f"{name} {label_of(url_slot)}", *src, finish(acts)))
+    elif daily:
+        month, day = int(daily.group(1)), int(daily.group(2))
+        sec = f"{month}月" + ("上席" if day <= 10 else "中席" if day <= 20 else "下席")
+        for slot, acts in by_slot.items():
+            slot = slot or ("night" if daily.group(3) == "夜の部" else url_slot)
+            title = f"{sec} {label_of(slot)}" + (f"（{event}）" if event else "")
+            out.append(Program("suzumoto", slot, suzumoto_year(month), month, day, day, title, *src, finish(acts)))
+    elif regular:
+        month, first, last = int(regular.group(1)), int(regular.group(3)), int(regular.group(4))
+        title = f"{month}月{regular.group(2) or ''} {label_of(url_slot)}"
+        out.append(Program("suzumoto", url_slot, suzumoto_year(month), month, first, last, title, *src, finish(acts)))
     elif yoichi:
         month, first = int(yoichi.group(1)), int(yoichi.group(2))
-        last = first
-        special = re.search(r"＜鈴本余一会＞\s*(.+)$", head) or re.search(r"<鈴本余一会>\s*(.+)$", head)
-        title = "余一会 " + (squash(special.group(1)) if special else "")
-    else:
-        return None
-    year = TODAY.year + (1 if month < TODAY.month - 6 else 0)
-    return Program("suzumoto", slot, year, month, first, last, title.strip(), "鈴本演芸場 公式サイト", url, acts)
+        slot = "night" if yoichi.group(3) == "夜" else "day"
+        special = re.search(r"＜鈴本余一会＞\s*(.+)$", head)
+        title = ("余一会 " + (squash(special.group(1)) if special else "")).strip()
+        out.append(Program("suzumoto", slot, suzumoto_year(month), month, first, first, title, *src, finish(acts)))
+    return out
 
 
 def suzumoto_programs():
     top = fetch("https://rakugo.or.jp/")
-    pages = sorted(set(re.findall(r'href="(\d{4}-\d{1,2}(?:kami|naka|shimo)-(?:hiru|yoru)\.html|\d{4}-\d{1,2}yoichi\.html)"', top)))
+    pages = set(re.findall(r'href="(\d{4}-\d{1,2}(?:kami|naka|shimo)-(?:hiru|yoru)\.html'
+                           r'|\d{4}-\d{1,2}yoichi\.html|\d{4}-hatsu-\d\.html'
+                           r'|(?:\d{4}-)?\d{1,2}-\d{1,2}[\w-]*\.html)"', top))
     out = []
-    for p in pages:
+    for p in sorted(pages):
         try:
-            prog = parse_suzumoto_page("https://rakugo.or.jp/" + p)
+            out += parse_suzumoto_page("https://rakugo.or.jp/" + p)
         except Exception as e:
             print(f"  鈴本 {p}: {e!r}", file=sys.stderr)
-            continue
-        if prog:
-            out.append(prog)
+    # 日替わりのページ（1日分）を、同じ日を含む期間の番組より先に置く（同じ公演は先のものが残る）
+    out.sort(key=lambda prog: len(prog.dates) > 1)
     return out
 
 
@@ -397,22 +516,39 @@ def suzumoto_programs():
 def suehirotei_programs():
     base = "http://suehirotei.com/"
     top = fetch(base)
-    pages = sorted(set(re.findall(r'href="(\d{1,2}(?:kami|naka|shimo)(?:\.html|/index\.html|/))"', top)))
+    pages = sorted(set(re.findall(r'href="((?:\d{1,2}(?:kami|naka|shimo)|[a-z_]*seki[a-z_]*)(?:\.html|/index\.html|/))"', top)))
     out = []
     for p in pages:
         url = base + p
         s = fetch(url)
         main = s[s.find("<main"):]
-        head = zen_num(text_of(re.search(r'class="[^"]*jouseki[^"]*">(.*?)</div>', main, re.S).group(1)))
-        m = re.search(r"(\d+)月(上席|中席|下席)\((\d+)日[～〜~](\d+)日\)", head)
-        if not m:
+        jm = re.search(r'class="[^"]*jouseki[^"]*"[^>]*>(.*?)</div>', main, re.S)
+        if not jm:
             continue
-        month, first, last = int(m.group(1)), int(m.group(3)), int(m.group(4))
+        head = zen_num(text_of(jm.group(1)))
+        # 「12月中席(11日～20日)」、正月は「正月初席前半(1日～5日)」「正月二之席(11日～20日)」
+        m = re.search(r"(\d+)月(上席|中席|下席)\((\d+)日[～〜~](\d+)日\)", head)
+        shogatsu = re.search(r"正月(初席|二之席)(前半|後半)?\((\d+)日[～〜~](\d+)日\)", head)
+        if m:
+            month, seki_name = int(m.group(1)), f"{m.group(1)}月{m.group(2)}"
+        elif shogatsu:
+            month, seki_name, m = 1, "正月" + shogatsu.group(1) + (shogatsu.group(2) or ""), shogatsu
+        else:
+            continue
+        first, last = int(m.group(3)), int(m.group(4))
         year = TODAY.year + (1 if month < TODAY.month - 6 else 0)
         for part in re.split(r'<th colspan="4"', main)[1:]:
-            slot = "day" if "昼の部" in part[:200] else "night"
+            th = part[:part.find("</th>")] if "</th>" in part else part[:200]
+            th = zen_num(squash(text_of(th[th.find(">") + 1:])))  # 「第一部(11:00〜14:30)」
+            part_no = part_number(re.sub(r"[(（].*", "", th))
+            start, end = times_in(th)
+            if part_no:
+                slot = slot_of_start(start)  # 正月の部制「第一部(11:00〜14:30)」
+            else:
+                slot = "day" if "昼の部" in part[:200] else "night"
             acts, group = [], None
-            for row in re.findall(r"<tr[^>]*>(.*?)</tr>", part, re.S):
+            # 閉じタグの抜けた行（<td>…</td><tr><tr>）があるので、<tr で区切って読む
+            for row in re.split(r"<tr[^>]*>", part)[1:]:
                 cells = re.findall(r"<td[^>]*>(.*?)</td>", row, re.S)
                 if len(cells) < 3:
                     continue
@@ -442,8 +578,14 @@ def suehirotei_programs():
             if acts:
                 if not any(a.tori for a in acts):
                     acts[-1].tori = True
-                title = f"{month}月{m.group(2)} {'昼' if slot == 'day' else '夜'}の部"
-                out.append(Program("suehirotei", slot, year, month, first, last, title, "新宿末廣亭 公式サイト", url, acts))
+                if part_no:
+                    out.append(Program("suehirotei", slot, year, month, first, last,
+                                       f"{seki_name} {PART_LABELS.get(part_no, f'{part_no}部')}", "新宿末廣亭 公式サイト",
+                                       url, acts, part=part_no, start=start, end=end))
+                else:
+                    title = f"{seki_name} {'昼' if slot == 'day' else '夜'}の部"
+                    out.append(Program("suehirotei", slot, year, month, first, last, title, "新宿末廣亭 公式サイト",
+                                       url, acts))
     return out
 
 
@@ -470,47 +612,78 @@ def asakusa_programs():
     return out
 
 
-def asakusa_part_slot(text):
-    """「【第一部】」「【引き続き二部】」などの見出し → 昼（1部・2部）／夜（3部以降）。見出しでなければ None"""
-    m = re.fullmatch(r"【[^】]*?([一二三四五1-5])部】", text)
-    if not m:
-        return None
-    return "day" if m.group(1) in "一二12" else "night"
-
-
 def asakusa_note_line(line):
     """『会の名前』・「第55回」・開場／開演／終演の案内など、出演者ではない行"""
-    return bool(re.fullmatch(r"第\d+回|『.*|.*』", line) or re.search(r"開場|開演|終演", line))
+    return bool(re.fullmatch(r"第\d+回|『.*|.*』", line) or re.search(r"開場|開演|終演|お客様|ご了承|ご入場", line))
 
 
 def parse_asakusa_day(s, url, y, mo, d):
     """浅草演芸ホールの1日分のページ。
 
-    ふだんは「昼の部」「夜の部」の2つの欄。年末などの変則日（漫才協会の特別興行）は
-    「1部・2部」「3部」の欄で、2部が欄をまたぐので【第一部】【第二部】【引き続き二部】【第三部】の
-    見出しで分け、1部・2部を昼の部、3部を夜の部とする。左の列は芸種ではなく時刻になっている。
+    ふだんは「昼の部」「夜の部」の2つの欄。正月の初席は「1部・2部」「3部・4部」の欄に
+    〔　一　部　〕〜〔　四　部　〕の見出し、年末の漫才協会の特別興行は【第一部】【引き続き二部】【第三部】の
+    見出しがあり、部ごとに別の公演にする（2部が欄をまたぐことがあるので「引き続き」は同じ部の続き）。
+    部の昼・夜は、その部の見出しが最初に出てくる欄（左＝昼、右＝夜）で決める。左の列は芸種でなく時刻のことがある。
     """
     s = s[:s.find('<div class="note_shc"')] if '<div class="note_shc"' in s else s
-    by_parts = any(asakusa_part_slot(squash(text_of(x))) for x in re.findall(r'<td>(【[^<]*】)</td>', s))
-    acts_of = {"day": [], "night": []}
-    parts_of = {"day": [], "night": []}
-    event_of = {"day": None, "night": None}  # 「圓菊一門会」など特別番組の名前
-    slot = "day"
-    for li in re.split(r'<li class="f\d">', s)[1:]:
-        if not by_parts:
-            slot = "day" if "昼の部" in li[:300] else "night"
-        for row in re.findall(r"<tr><th><p>(.*?)</p></th><td>(.*?)</table></td></tr>", li, re.S):
-            genre, td = row
+    groups = {}   # key（"day"/"night" または部の番号）→ {"slot", "part", "start", "acts", "event"}
+    order = []
+
+    def group(key, slot, part=None, start=None):
+        if key not in groups:
+            groups[key] = {"slot": slot, "part": part, "start": start, "acts": [], "event": None, "col": col}
+            order.append(key)
+        return groups[key]
+
+    lis = re.split(r'<li class="f\d">', s)[1:]
+    col_ends = []  # 欄ごとの終演時刻
+    col = 0
+    cur = None
+    for col, li in enumerate(lis):
+        head = squash(text_of(re.sub(r"<br\s*/?>", " ", li[:li.find("</h3>")] if "</h3>" in li else li[:300])))
+        col_slot = "day" if "昼の部" in head else "night" if "夜の部" in head else ("day" if col == 0 else "night")
+        col_start, col_end = times_in(head)
+        col_ends.append(col_end)
+        if cur is None or not isinstance(cur, int):
+            cur = col_slot  # 部制でなければ欄ごと（昼の部・夜の部）
+            group(cur, col_slot, start=col_start)
+        hour = col_start
+        # 時刻の見出し（<h4>ー 10時00分～ ー</h4>）と番組の行を出てくる順に読む
+        tokens = re.findall(r"<h4>(.*?)</h4>|<tr><th><p>(.*?)</p></th><td>(.*?)</table></td></tr>", li, re.S)
+        for h4, genre, td in tokens:
+            if h4:
+                hour = clock(text_of(h4)) or hour
+                continue
             genre = squash(text_of(genre))
+            row_time = None
             if re.fullmatch(r"\d{1,2}[:：]\d{2}", genre):
+                row_time = clock(genre)
+                hour = row_time or hour
                 genre = ""  # 時刻（芸種の表記なし）
             tori = "主任" in td.split("<table")[0]
             inner = td[td.find("<table"):]
             cells = [c for c in re.findall(r"<td[^>]*>(.*?)</td>", inner, re.S)]
             alternating = "（交互）" in inner
             texts = [c for c in cells if "<img" not in c and "交互" not in c]
-            if re.search(r"終演|休憩|換気", text_of(inner)):
-                continue  # 「～第一部終演～（場内換気・休憩）」
+            plain = squash(text_of(inner))
+            # 部の見出しの後ろに案内が続くことがある（「〔　一　部　〕<br>10時開演につき、出演者変動がございます。…」）
+            lines_in = [squash(text_of(x)) for x in re.split(r"<br\s*/?>", inner)]
+            lines_in = [x for x in lines_in if x]
+            num = part_number(lines_in[0]) if lines_in else None
+            if num:
+                # 部の見出し：「引き続き」は前の部の続き。新しい部はこの欄の昼・夜に入れる
+                if "引き続き" not in plain or num not in groups:
+                    if isinstance(cur, str) and not groups[cur]["acts"]:
+                        groups.pop(cur)
+                        order.remove(cur)
+                    group(num, col_slot, part=num, start=hour)
+                cur = num
+                extra = "".join(lines_in[1:])
+                if extra and not groups[num].get("note"):
+                    groups[num]["note"] = extra
+                continue
+            if re.search(r"終演|休憩|換気|入替", plain):
+                continue  # 「～第一部終演～（場内換気・休憩）」「---仲入り入替え---」
             names, notes = [], []
             for c in texts:
                 parts = [squash(text_of(x)) for x in re.split(r"<br\s*/?>", c)]
@@ -519,21 +692,15 @@ def parse_asakusa_day(s, url, y, mo, d):
                 notes += [p for p in parts if not re.fullmatch(r"「[^」]*」", p) and asakusa_note_line(p)]
                 names.append([p for p in parts if not re.fullmatch(r"「[^」]*」", p) and not asakusa_note_line(p)])
             names = [n for n in names if n]
+            g = groups[cur]
             if not names:
                 event = "".join(notes)
                 m = re.search(r"『([^』]+)』", event)
-                if m and not acts_of[slot] and not event_of[slot]:
-                    event_of[slot] = m.group(1)
+                if m and not g["acts"] and not g["event"]:
+                    g["event"] = m.group(1)
                 continue
             first = names[0][0]
-            part_slot = asakusa_part_slot(first) if by_parts else None
-            if part_slot:
-                slot = part_slot
-                m = re.search(r"([一二三四五1-5])部", first)
-                if m and "引き続き" not in first:
-                    parts_of[slot].append(zen_num(m.group(1)).translate(str.maketrans("一二三四五", "12345")))
-                continue
-            if first.startswith(("～", "~", "∻", "【")) or set(first) <= set("∻〜～~ー-"):
+            if first.startswith(("～", "~", "∻", "【", "〔")) or set(first) <= set("∻〜～~ー-"):
                 continue  # 「～第一部終演～」「∻∻∻」などの区切り
             if first.startswith("《"):
                 # 《真打披露目コーナー》：昇進する組だけを出演者に（「～立合い～」以降の理事は除く）
@@ -544,7 +711,7 @@ def parse_asakusa_day(s, url, y, mo, d):
                         break
                     honorees.append(x)
                 if honorees:
-                    acts_of[slot].append(Act(genre, [Entry(x) for x in honorees]))
+                    g["acts"].append(Act(genre, [Entry(x) for x in honorees]))
                 continue
             if any("仲入" in x for n in names for x in n) or any("口上" in x for n in names for x in n):
                 continue
@@ -561,20 +728,35 @@ def parse_asakusa_day(s, url, y, mo, d):
                     entries = [Entry("".join(flat))]  # 「北見伸」「＆スティファニー」
                 else:
                     entries = [Entry(join_duo(flat) if len(flat) > 1 else flat[0])]
-            acts_of[slot].append(Act(genre, entries, alternating=alternating, tori=tori))
+            if g["part"] and not g["acts"] and row_time:
+                g["start"] = row_time  # 見出しの後の最初の出番の時刻（年末の特別興行は左の列が時刻）
+            g["acts"].append(Act(genre, entries, alternating=alternating, tori=tori))
     out = []
-    sec = "上席" if d <= 10 else "中席" if d <= 20 else "下席"
-    for slot, acts in acts_of.items():
+    sec = f"{mo}月" + ("上席" if d <= 10 else "中席" if d <= 20 else "下席")
+    if mo == 1 and d <= 20:
+        sec = "正月初席" if d <= 10 else "正月二之席"
+    parted = [k for k in order if isinstance(k, int) and groups[k]["acts"]]
+    for i, key in enumerate(order):
+        g = groups[key]
+        acts = g["acts"]
         if not acts:
             continue
         if not any(a.tori for a in acts):
             acts[-1].tori = True
-        title = f"{mo}月{sec} {'昼' if slot == 'day' else '夜'}の部"
-        if event_of[slot]:
-            title += f"（{event_of[slot]}）"
-        elif by_parts and parts_of[slot]:
-            title += "（" + "・".join(f"{n}部" for n in parts_of[slot]) + "）"
-        out.append(Program("asakusa", slot, y, mo, d, d, title, "浅草演芸ホール 公式サイト", url, acts))
+        if g["part"]:
+            # 終演：同じ欄の次の部の開演、欄の最後の部なら欄の終演
+            later = [groups[k]["start"] for k in parted if k > key and groups[k]["col"] == g["col"] and groups[k]["start"]]
+            later = later or [col_ends[g["col"]]] if g["col"] < len(col_ends) else later
+            title = f"{sec} {PART_LABELS.get(g['part'], str(g['part']) + '部')}"
+            if g["event"]:
+                title += f"（{g['event']}）"
+            out.append(Program("asakusa", g["slot"], y, mo, d, d, title, "浅草演芸ホール 公式サイト", url, acts,
+                               note=g.get("note"), part=g["part"], start=g["start"], end=later[0] if later else None))
+        else:
+            title = f"{sec} {'昼' if g['slot'] == 'day' else '夜'}の部"
+            if g["event"]:
+                title += f"（{g['event']}）"
+            out.append(Program("asakusa", g["slot"], y, mo, d, d, title, "浅草演芸ホール 公式サイト", url, acts))
     return out
 
 
@@ -592,16 +774,18 @@ def rk_ikebukuro_programs():
         url = base + "?title=" + urllib.parse.quote(t)
         s = fetch(url)
         s = re.sub(r"<script.*?</script>|<svg.*?</svg>", "", s, flags=re.S)
-        head = re.search(r'id="program" aria-label="池袋演芸場 (\d+)月(上席|中席|下席)\s*（(\d+)日〜(\d+)日）"', s)
+        head = re.search(r'id="program" aria-label="池袋演芸場 (\d+|正)月(上席|中席|下席|初席|二之席)\s*（(\d+)日〜(\d+)日）"', s)
         if not head:
             continue
-        month, first, last = int(head.group(1)), int(head.group(3)), int(head.group(4))
+        month = 1 if head.group(1) == "正" else int(head.group(1))
+        first, last = int(head.group(3)), int(head.group(4))
+        seki_name = f"{head.group(1)}月{head.group(2)}"
         year = TODAY.year + (1 if month < TODAY.month - 6 else 0)
         # 番組は隠し要素（S:0）に入っていることがあるので、最後に出てくるものを使う
         region = s[s.rfind('aria-labelledby="ikebukuro"'):]
         for block in re.split(r"<p[^>]*>(?=昼席|夜席)", region)[1:]:
             slot = "day" if block.startswith("昼席") else "night"
-            title = f"{month}月{head.group(2)} {'昼' if slot == 'day' else '夜'}の部"
+            title = f"{seki_name} {'昼' if slot == 'day' else '夜'}の部"
             acts = []
             special = []
             lis = []
@@ -665,18 +849,27 @@ def gk_ikebukuro_programs(members):
         t = re.sub(r"\s+", " ", text_of(s))
         if "池袋演芸場" not in t[:3000] and "池袋演芸場" not in t:
             continue
-        hm = re.search(r"([十一二三]+)月([上中下])席\s*(前半|後半)?\s*(\d+)月(\d+)〜(\d+)日", t)
+        hm = re.search(r"([十一二三]+|正)月([上中下]席|初席|二之席)\s*(前半|後半)?\s*(\d+)月(\d+)〜(\d+)日", t)
         if not hm or "池袋演芸場" not in t[max(0, hm.start() - 200):hm.end() + 50]:
             continue
         month, first, last = int(hm.group(4)), int(hm.group(5)), int(hm.group(6))
+        seki_name = (f"正月{hm.group(2)}" if hm.group(1) == "正" else f"{month}月{hm.group(2)}") + (hm.group(3) or "")
         year = TODAY.year + (1 if month < TODAY.month - 6 else 0)
         for table in re.findall(r'<table cellpadding="5px".*?</table>', s, re.S):
             rows = re.findall(r"<tr>(.*?)</tr>", table, re.S)
             if not rows:
                 continue
             head = squash(text_of(rows[0]))
-            slot = "day" if head.startswith("昼の部") else "night"
-            subtitle = head.replace("昼の部", "").replace("夜の部", "")
+            # 見出しは「昼の部」「夜の部」、正月の部制は「第一部」と時刻の行（「11:30〜14:20」）
+            part_no = part_number(head)
+            start = end = None
+            if part_no:
+                start, end = times_in(squash(text_of(rows[1]))) if len(rows) > 1 else (None, None)
+                slot = slot_of_start(start)
+                subtitle = ""
+            else:
+                slot = "day" if head.startswith("昼の部") else "night"
+                subtitle = head.replace("昼の部", "").replace("夜の部", "")
             acts, group, notes = [], None, []
             for row in rows[1:]:
                 cells = re.findall(r"<td[^>]*>(.*?)</td>", row, re.S)
@@ -686,9 +879,14 @@ def gk_ikebukuro_programs(members):
                 link = re.search(r'href="([^"]+)"', cells[2])
                 left = re.search(r'class="LeftItem">(.*?)</p>', cells[2], re.S)
                 right = re.search(r'class="RightItem">(.*?)</p>', cells[2], re.S)
+                if left and "<img" in left.group(1):
+                    # 写真付きの行（主任など）：名前と芸種は <ul><li> に入っている
+                    lis = re.findall(r"<li[^>]*>(.*?)</li>", cells[2], re.S)
+                    left = re.match(r"(.*)", lis[0], re.S) if lis else None
+                    right = re.match(r"(.*)", lis[1], re.S) if len(lis) > 1 else None
                 if not left:
                     txt = squash(text_of(cells[2]))
-                    if txt and "仲入" not in txt:
+                    if txt and ("仲入" not in txt or "交互" in txt):  # 交互の日程には「仲入後真打交互」もある
                         notes.append(re.sub(r"\s+", " ", text_of(cells[2])).strip())
                     continue
                 name = squash(text_of(left.group(1)))
@@ -732,7 +930,12 @@ def gk_ikebukuro_programs(members):
                                     m = members.lookup_given(repl, GK)
                                     e.subs[d] = m["name"] if m else squash(repl)
                         break
-            title = f"{month}月{hm.group(2)}席 {'昼' if slot == 'day' else '夜'}の部"
+            if part_no:
+                out.append(Program("ikebukuro", slot, year, month, first, last,
+                                   f"{seki_name} {PART_LABELS.get(part_no, f'{part_no}部')}",
+                                   "落語芸術協会 公演スケジュール", url, acts, part=part_no, start=start, end=end))
+                continue
+            title = f"{seki_name} {'昼' if slot == 'day' else '夜'}の部"
             if subtitle:
                 title += " " + subtitle
             out.append(Program("ikebukuro", slot, year, month, first, last, title, "落語芸術協会 公演スケジュール",
@@ -918,11 +1121,21 @@ def build(programs, members, previous=None, previous_list=()):
                         add(e.name, status, alternatingWith=partner, note=note)
             key = (p.venue, day, p.slot)
             covered.add(key)
-            performances.append({
+            item = {
                 "id": f"{p.venue}-{day.isoformat()}-{p.slot}", "venueID": p.venue, "date": day.isoformat(),
                 "slot": p.slot, "section": section_of(day), "title": p.title, "associationID": assoc,
                 "informationStatus": p.status, "note": p.note, "appearances": apps,
-            })
+            }
+            if p.part:
+                # 部制（正月など）：部ごとに別の公演。id に部の番号を入れる（同じ昼・夜に2つの部が入るため）
+                item["id"] = f"{p.venue}-{day.isoformat()}-part{p.part}"
+                item["part"] = p.part
+                item["partLabel"] = PART_LABELS.get(p.part, f"{p.part}部")
+            if p.start:
+                item["startTime"] = p.start
+            if p.end:
+                item["endTime"] = p.end
+            performances.append(item)
 
     # 番組が出ていない日は「番組未発表」として入れる（出演なしと誤判定しないため）
     if performances:
@@ -940,7 +1153,10 @@ def build(programs, members, previous=None, previous_list=()):
                             "appearances": [],
                         })
             d += dt.timedelta(days=1)
-    performances.sort(key=lambda x: (x["date"], x["venueID"], x["slot"]))
+    # 部制の昼・夜には、部のない公演（同じ日を含む別の番組など）を入れない
+    parted = {(x["venueID"], x["date"], x["slot"]) for x in performances if x.get("part")}
+    performances = [x for x in performances if x.get("part") or (x["venueID"], x["date"], x["slot"]) not in parted]
+    performances.sort(key=lambda x: (x["date"], x["venueID"], x["slot"], x.get("part") or 0))
     # 同じ id の重複（同じ日を2つの番組が含む場合）は先のものを残す
     seen, unique = set(), []
     for x in performances:
